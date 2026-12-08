@@ -11,6 +11,11 @@ import sys
 
 from pathtriage import __version__
 
+# Exit codes. EXIT_FINDINGS is reserved rather than used: it is what `analyze`
+# will return once a path can carry a scoping verdict, and naming it here keeps
+# a later version from picking a different number for the same meaning.
+EXIT_OK, EXIT_FINDINGS, EXIT_CANNOT_RUN = 0, 1, 2
+
 
 def cmd_scan(args: argparse.Namespace) -> int:
     if args.provider != "aws":
@@ -202,10 +207,204 @@ def nx_write(graph, path: str) -> None:
     nx.write_graphml(graph, path)
 
 
+def cmd_gather(args: argparse.Namespace) -> int:
+    """Read an account into a snapshot file. The only command that needs access."""
+    from pathtriage.collect.aws import gather
+    from pathtriage import snapshot as S
+
+    if args.provider != "aws":
+        print(f"[!] gather is implemented for aws, not {args.provider}", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    print(f"[*] reading the account (profile={args.profile or 'default'})")
+    snap = gather(profile=args.profile, region=args.region)
+    S.write(snap, args.out)
+
+    print(f"[+] account {snap.account or 'unknown'}, "
+          f"{len(snap.identities)} identities, "
+          f"{len(snap.policies)} managed policy documents")
+    denied = snap.gaps_for(S.DENIED)
+    if denied:
+        # Named rather than counted, because the operator reading this line is
+        # usually the one who can grant the missing permission.
+        print(f"[!] {len(denied)} read(s) were refused, so the snapshot is "
+              f"incomplete and the analysis will say so")
+        for g in denied[:5]:
+            print(f"      {g.what}: {g.scope}")
+        if len(denied) > 5:
+            print(f"      ... and {len(denied) - 5} more")
+    print(f"[+] written to {args.out}")
+    if snap.is_empty():
+        print("[-] no identities were readable", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+    return EXIT_OK
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    """Work from a snapshot file. Makes no calls to any provider."""
+    from pathtriage import snapshot as S
+
+    try:
+        snap = S.read(args.snapshot)
+    except (OSError, S.Unreadable) as e:
+        print(f"[-] {e}", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    kinds = {}
+    for ident in snap.identities.values():
+        kinds[ident.get("kind", "?")] = kinds.get(ident.get("kind", "?"), 0) + 1
+    shape = ", ".join(f"{n} {k}" if n == 1 else f"{n} {k}s"
+                      for k, n in sorted(kinds.items())) or "none"
+    stores = {}
+    for r in snap.resources.values():
+        kind = str(r.get("type", "?")).rsplit(":", 1)[-1]
+        stores[kind] = stores.get(kind, 0) + 1
+    trails = (snap.records or {}).get("trails") or []
+
+    print(f"Snapshot: {snap.provider} account {snap.account or 'unknown'}, "
+          f"gathered {snap.collected_at}")
+    print(f"  identities {len(snap.identities)} ({shape})")
+    print(f"  managed policy documents {len(snap.policies)}")
+    print(f"  data stores {len(snap.resources)}"
+          + (f" ({', '.join(f'{n} {k}' if n == 1 else f'{n} {k}s'
+                            for k, n in sorted(stores.items()))})"
+             if stores else ""))
+    print(f"  regions walked {len(snap.regions)}")
+    print(f"  trails {len(trails)}"
+          + (f", {sum(1 for t in trails if t.get('logging'))} logging"
+             if trails else ""))
+    print()
+
+    print("Paths")
+    print("-" * 72)
+    print("  no (identity, store) pair carries a verdict yet. The snapshot")
+    print("  holds the reach side and the evidence side, and the computation")
+    print("  that decides whether access could be established, or ruled out,")
+    print("  is not written yet. This command reports coverage only.")
+    print()
+
+    print("What this snapshot could not read")
+    print("-" * 72)
+    if not snap.gaps:
+        print("  nothing: every read this version makes succeeded")
+    for reason in (S.DENIED, S.FAILED, S.TRUNCATED, S.NOT_COLLECTED):
+        group = snap.gaps_for(reason)
+        if not group:
+            continue
+        print(f"  {reason.replace('_', ' '):14s} {len(group)}")
+        for g in group[:args.limit or len(group)]:
+            scope = f": {g.scope}" if g.scope else ""
+            print(f"      {g.what}{scope}")
+        if args.limit and len(group) > args.limit:
+            print(f"      ... and {len(group) - args.limit} more")
+    return EXIT_OK
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """One store, one answer. The narrow first run."""
+    from pathtriage import check as C
+    from pathtriage import snapshot as S
+
+    try:
+        service, arn, name = C.parse_target(args.target)
+    except ValueError as e:
+        print(f"[-] {e}", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+    if service != "s3":
+        print(f"[!] check reads S3 stores in this version, not {service}",
+              file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    if args.snapshot:
+        try:
+            snap = S.read(args.snapshot)
+        except (OSError, S.Unreadable) as e:
+            print(f"[-] {e}", file=sys.stderr)
+            return EXIT_CANNOT_RUN
+    else:
+        import boto3
+        from pathtriage.collect.aws import AwsCollector
+        from pathtriage.collect.records import RecordCollector
+        session = boto3.Session(profile_name=args.profile, region_name=args.region)
+        collector = AwsCollector(session)
+        snap = S.Snapshot(provider="aws", account="", collected_at=S.now())
+        who, ok = collector._try(snap, "caller identity", "account",
+                                 session.client("sts").get_caller_identity)
+        snap.account = who.get("Account", "") if ok else ""
+        where, _ = collector._try(
+            snap, "bucket region", name,
+            lambda: session.client("s3").get_bucket_location(
+                Bucket=name).get("LocationConstraint"))
+        region = where or args.region or session.region_name or "us-east-1"
+        snap.regions = [region]
+        snap.resources[arn] = {"type": "AWS::S3::Bucket", "name": name,
+                               "region": region, "resource_policy": None}
+        RecordCollector(session, collector).collect(snap)
+
+    answer = C.verdict_for(snap, arn, service)
+    print(f"{arn}")
+    print()
+    print("  evidence")
+    for r in answer["rungs"]:
+        mark = "yes" if r["available"] else " no"
+        print(f"    {mark}  {r['rung']:14s} {r['source'] or r['why']}")
+    print()
+    print(f"  record on access:  {answer['verdict'].upper()}")
+    print(f"  resolution:        {answer['resolution']}")
+    print(f"  names objects:     {'yes' if answer['can_name_objects'] else 'no'}")
+    print(f"  can exclude:       {'yes' if answer['can_rule_out'] else 'NO'}")
+    print(f"  why:               {answer['why']}")
+    for limit in answer["limits"]:
+        print(f"  limit:             {limit}")
+    denied = snap.gaps_for(S.DENIED)
+    if denied:
+        print(f"  not readable:      {len(denied)} "
+              f"({', '.join(sorted({g.what for g in denied}))})")
+    print()
+    if not answer["can_rule_out"]:
+        print("No evidence source covers this store. A breach touching it")
+        print("could not be narrowed, and every record in it would be inside")
+        print("the notification set.")
+        return EXIT_FINDINGS
+    if not answer["can_name_objects"]:
+        print("Access can be bounded but not named. Narrowing stops at the")
+        print("store, so every record stays in unless the bound excludes it")
+        print("by size.")
+        return EXIT_FINDINGS
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pathtriage", description="IAM attack-path discovery")
     parser.add_argument("--version", action="version", version=f"pathtriage {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    gather = sub.add_parser(
+        "gather", help="read an account into a snapshot file (needs credentials)")
+    gather.add_argument("--provider", choices=["aws", "azure"], default="aws")
+    gather.add_argument("--profile", default=None, help="named credentials profile")
+    gather.add_argument(
+        "--region", default=None,
+        help="region for the API endpoints; the profile or environment decides "
+             "when this is not given")
+    gather.add_argument("--out", required=True, help="write the snapshot here")
+    gather.set_defaults(func=cmd_gather)
+
+    analyze = sub.add_parser(
+        "analyze", help="work from a snapshot file, with no account access")
+    analyze.add_argument("snapshot", help="a snapshot written by gather")
+    analyze.add_argument("--limit", type=int, default=0,
+                         help="show only the first N gaps of each kind (0 = all)")
+    analyze.set_defaults(func=cmd_analyze)
+
+    check = sub.add_parser(
+        "check", help="one store: could a breach touching it be narrowed")
+    check.add_argument("target", help="an ARN, an s3:// URL, or a bucket name")
+    check.add_argument("--snapshot", default=None,
+                       help="read a snapshot instead of the account")
+    check.add_argument("--profile", default=None)
+    check.add_argument("--region", default=None)
+    check.set_defaults(func=cmd_check)
 
     scan = sub.add_parser("scan", help="enumerate a provider and build the attack graph")
     scan.add_argument("--provider", choices=["aws", "azure"], required=True)
