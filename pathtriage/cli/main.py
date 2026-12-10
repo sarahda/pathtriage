@@ -374,6 +374,58 @@ def cmd_check(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_window(args: argparse.Namespace) -> int:
+    """How long credentials outlive the record of their use."""
+    from pathtriage import blind as B
+    from pathtriage import snapshot as S
+
+    try:
+        snap = S.read(args.snapshot)
+    except (OSError, S.Unreadable) as e:
+        print(f"[-] {e}", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    kept = B.evidence_retention(snap, kind=args.kind)
+    print(f"Evidence retention for {args.kind} events: "
+          f"{B._describe(kept['days'])}  ({kept['basis']}, {kept['what']})")
+    for option in kept["considered"]:
+        counted = "  " if option["kind"] == args.kind else "x "
+        print(f"  {counted}{B._describe(option['days']):>12s}  "
+              f"{option['kind']:10s} {option['what']}")
+    print("    x = a source of the other kind, not counted")
+    print()
+
+    rows = B.worst(snap)
+    if not rows:
+        print("  no identities in this snapshot")
+        return EXIT_CANNOT_RUN
+    print("Credentials against that retention")
+    worst = 0
+    for row in rows[: args.limit or len(rows)]:
+        if row["bounded"] is None:
+            mark = "  ?  "
+        elif row["bounded"] is False:
+            mark = " GAP "
+            worst += 1
+        elif row["days"]:
+            mark = " GAP "
+            worst += 1
+        else:
+            mark = "  ok "
+        span = ("unbounded" if row["bounded"] is False
+                else "unknown" if row["bounded"] is None
+                else B._describe(row["days"]))
+        print(f"  {mark} {span:>10s}  {row['kind']:5s} {row['name']}")
+        print(f"              {row['why']}")
+    print()
+    if worst:
+        print(f"{worst} identit(ies) can be used over a span no evidence")
+        print("covers. Activity in that span can be neither shown nor ruled")
+        print("out, and no later investigation recovers it.")
+        return EXIT_FINDINGS
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pathtriage", description="IAM attack-path discovery")
     parser.add_argument("--version", action="version", version=f"pathtriage {__version__}")
@@ -405,6 +457,15 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--profile", default=None)
     check.add_argument("--region", default=None)
     check.set_defaults(func=cmd_check)
+
+    window = sub.add_parser(
+        "window", help="how long credentials outlive the evidence of their use")
+    window.add_argument("snapshot")
+    window.add_argument("--limit", type=int, default=0)
+    window.add_argument("--kind", choices=["data", "management"],
+                        default="data",
+                        help="which evidence the window is measured against")
+    window.set_defaults(func=cmd_window)
 
     scan = sub.add_parser("scan", help="enumerate a provider and build the attack graph")
     scan.add_argument("--provider", choices=["aws", "azure"], required=True)

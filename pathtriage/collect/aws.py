@@ -28,6 +28,7 @@ NEEDED = (
     "iam:GetUserPolicy", "iam:GetRolePolicy", "iam:GetGroupPolicy",
     "iam:ListGroupsForUser",
     "iam:GetPolicy", "iam:GetPolicyVersion",
+    "iam:ListAccessKeys",
 )
 
 
@@ -227,8 +228,15 @@ class AwsCollector:
                     attached = attached + held["attached"]
                     for pn, doc in held["inline"].items():
                         inline[f"{group_name}/{pn}"] = doc
+                keys, _ = self._try(
+                    snap, "access keys", name,
+                    lambda: [{"id": k["AccessKeyId"], "status": k["Status"],
+                              "created": str(k.get("CreateDate", ""))}
+                             for k in self.iam.list_access_keys(
+                                 UserName=name)["AccessKeyMetadata"]])
                 snap.identities[u["Arn"]] = {
                     "name": name, "kind": "user", "path": u.get("Path", "/"),
+                    "access_keys": keys or [],
                     "trust_policy": None, "attached": sorted(set(attached)),
                     "inline": inline, "groups": member_of or [],
                     "boundary_arn": (u.get("PermissionsBoundary") or {}).get(
@@ -243,6 +251,7 @@ class AwsCollector:
                 trust = r.get("AssumeRolePolicyDocument")
                 snap.identities[r["Arn"]] = {
                     "name": name, "kind": "role", "path": r.get("Path", "/"),
+                    "max_session_duration": r.get("MaxSessionDuration"),
                     "trust_policy": _document(trust) if trust else None,
                     "attached": self._attached(snap, "role", name),
                     "inline": self._inline(snap, "role", name),
