@@ -170,3 +170,39 @@ def test_the_snapshot_survives_a_round_trip(snapshot):
     assert again.account == snapshot.account
     assert len(again.identities) == len(snapshot.identities)
     assert len(again.gaps) == len(snapshot.gaps)
+
+
+# --------------------------------------------- the lower rungs are collected
+
+def test_a_read_source_with_nothing_in_it_is_an_empty_list(snapshot):
+    """Read and empty, which is a different answer from not read."""
+    assert snapshot.records["cloudfront"] == []
+    assert snapshot.records["flow_logs"] == []
+
+
+def test_a_source_that_could_not_be_read_stays_none_with_a_gap(snapshot):
+    """moto has no Cost and Usage API, which is the shape of a denial in a
+    real account. The bottom rung must not read as absent."""
+    assert snapshot.records["cost_and_usage"] is None
+    assert any("cost and usage" in g.what for g in snapshot.gaps)
+
+
+def test_an_unread_bottom_rung_says_it_is_unsettled_not_absent(snapshot):
+    from pathtriage import evidence as E
+    rung = next(r for r in E.ladder(snapshot, f"arn:aws:s3:::{DATA}", "s3")
+                if r["rung"] == E.VOLUME)
+    assert rung["available"] is False
+    assert "not read" in rung["why"]
+
+
+def test_an_account_with_no_distribution_says_that_rather_than_unsettled(snapshot):
+    from pathtriage import evidence as E
+    rung = next(r for r in E.ladder(snapshot, f"arn:aws:s3:::{DATA}", "s3")
+                if r["rung"] == E.REQUEST)
+    assert "no distribution" in rung["why"]
+
+
+def test_object_listings_are_off_unless_asked_for(snapshot):
+    """An incident wants gather quick, and only the size argument needs the
+    key listing."""
+    assert snapshot.records["object_stats"] == {}

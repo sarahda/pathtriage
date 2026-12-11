@@ -217,7 +217,8 @@ def cmd_gather(args: argparse.Namespace) -> int:
         return EXIT_CANNOT_RUN
 
     print(f"[*] reading the account (profile={args.profile or 'default'})")
-    snap = gather(profile=args.profile, region=args.region)
+    snap = gather(profile=args.profile, region=args.region,
+                  object_stats=args.object_stats)
     S.write(snap, args.out)
 
     print(f"[+] account {snap.account or 'unknown'}, "
@@ -565,6 +566,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="region for the API endpoints; the profile or environment decides "
              "when this is not given")
     gather.add_argument("--out", required=True, help="write the snapshot here")
+    gather.add_argument("--object-stats", action="store_true",
+                        help="list object sizes per bucket, which the size "
+                             "argument needs and an incident does not; off by "
+                             "default so gather stays quick")
     gather.set_defaults(func=cmd_gather)
 
     analyze = sub.add_parser(

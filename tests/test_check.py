@@ -12,6 +12,7 @@ from __future__ import annotations
 import pytest
 
 from pathtriage import check as C
+from pathtriage import evidence as E
 from pathtriage import snapshot as S
 
 ARN = "arn:aws:s3:::customer-data"
@@ -161,13 +162,15 @@ def test_volume_evidence_bounds_without_naming():
     """
     snap = snap_with()
     snap.records["cost_and_usage"] = [
-        {"name": "daily", "resources_included": True}]
+        {"name": "daily", "time_unit": "DAILY", "resources_included": True,
+         "delivering": True}]
     answer = C.verdict_for(snap, ARN, "s3")
     assert answer["resolution"] == C.VOLUME
     assert answer["can_rule_out"] is True
     assert answer["can_name_objects"] is False
     assert answer["verdict"] == C.PARTIAL
-    assert any("daily granularity" in l for l in answer["limits"])
+    # The granularity comes from the report's own TimeUnit, not a constant.
+    assert any("daily granularity" in limit for limit in answer["limits"])
 
 
 def test_with_server_access_logging_the_verdict_is_full():
@@ -208,3 +211,69 @@ def test_the_command_needs_far_fewer_permissions_than_a_full_gather():
     assert len(C.NEEDED_S3) < len(whole) / 3, (
         "the narrow run has to be narrow, or it dies in the same approval "
         "queue as a full gather")
+
+
+# ------------------------------------------- unread is not the same as absent
+
+def test_an_unread_volume_source_is_not_reported_as_absent():
+    """The bottom rung is the one that always exists, so "not read" and "not
+    configured" have to be different answers."""
+    snap = snap_with()
+    snap.records["cost_and_usage"] = None
+    snap.records["flow_logs"] = None
+    rung = next(r for r in E.ladder(snap, ARN, "s3") if r["rung"] == E.VOLUME)
+    assert "not read" in rung["why"]
+
+
+def test_a_read_account_with_no_volume_source_says_so():
+    snap = snap_with()
+    snap.records["cost_and_usage"] = []
+    snap.records["flow_logs"] = []
+    rung = next(r for r in E.ladder(snap, ARN, "s3") if r["rung"] == E.VOLUME)
+    assert "neither is configured" in rung["why"]
+
+
+def test_a_report_that_is_not_delivering_is_not_evidence():
+    snap = snap_with()
+    snap.records["cost_and_usage"] = [
+        {"name": "monthly", "time_unit": "DAILY", "resources_included": True,
+         "delivering": False, "last_status": "ERROR_NO_BUCKET"}]
+    snap.records["flow_logs"] = []
+    rung = next(r for r in E.ladder(snap, ARN, "s3") if r["rung"] == E.VOLUME)
+    assert rung["available"] is False
+    assert "not delivering" in rung["why"]
+
+
+def test_an_older_snapshot_keeps_the_verdict_it_had():
+    """A snapshot written before the delivery field existed must not lose a
+    rung, or two engagements stop comparing."""
+    snap = snap_with()
+    snap.records["cost_and_usage"] = [{"name": "daily",
+                                       "resources_included": True}]
+    rung = next(r for r in E.ladder(snap, ARN, "s3") if r["rung"] == E.VOLUME)
+    assert rung["available"] is True
+
+
+def test_the_granularity_limit_is_read_not_assumed():
+    snap = snap_with()
+    snap.records["cost_and_usage"] = [
+        {"name": "hourly", "time_unit": "HOURLY", "resources_included": True,
+         "delivering": True}]
+    rung = next(r for r in E.ladder(snap, ARN, "s3") if r["rung"] == E.VOLUME)
+    assert any("hourly granularity" in limit for limit in rung["limits"])
+
+
+def test_an_unrecorded_granularity_is_flagged_not_guessed():
+    snap = snap_with()
+    snap.records["cost_and_usage"] = [
+        {"name": "odd", "time_unit": "WEEKLY", "resources_included": True,
+         "delivering": True}]
+    rung = next(r for r in E.ladder(snap, ARN, "s3") if r["rung"] == E.VOLUME)
+    assert any("not settled" in limit for limit in rung["limits"])
+
+
+def test_an_unread_distribution_list_is_not_reported_as_absent():
+    snap = snap_with()
+    snap.records["cloudfront"] = None
+    rung = next(r for r in E.ladder(snap, ARN, "s3") if r["rung"] == E.REQUEST)
+    assert "not settled" in rung["why"]

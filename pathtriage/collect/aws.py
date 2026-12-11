@@ -49,10 +49,11 @@ def _document(value):
 class AwsCollector:
     """Walks an account and records both what it read and what it could not."""
 
-    def __init__(self, session, regions=()):
+    def __init__(self, session, regions=(), object_stats=False):
         self.session = session
         self.iam = session.client("iam")
         self.regions = list(regions)
+        self.object_stats = object_stats
 
     # ---------------------------------------------------------------- helpers
 
@@ -158,6 +159,12 @@ class AwsCollector:
         from pathtriage.collect.records import RecordCollector
         ResourceCollector(self.session, self).collect(snap)
         RecordCollector(self.session, self).collect(snap)
+
+        from pathtriage.collect.ladder import LadderCollector
+        buckets = ([r.get("name") for r in (snap.resources or {}).values()
+                    if r.get("type") == "AWS::S3::Bucket" and r.get("name")]
+                   if self.object_stats else [])
+        LadderCollector(self.session, self).collect(snap, buckets)
 
         # Both halves are here; the answer is not. A reader seeing reach and
         # coverage side by side would take the absence of findings for a
@@ -293,8 +300,11 @@ class AwsCollector:
             }
 
 
-def gather(profile=None, region=None, regions=()) -> S.Snapshot:
+def gather(profile=None, region=None, regions=(),
+           object_stats=False) -> S.Snapshot:
     """Collect a snapshot from whichever account the credentials point at."""
     import boto3
     session = boto3.Session(profile_name=profile, region_name=region)
-    return AwsCollector(session, regions=regions or ([region] if region else [])).collect()
+    return AwsCollector(session,
+                        regions=regions or ([region] if region else []),
+                        object_stats=object_stats).collect()

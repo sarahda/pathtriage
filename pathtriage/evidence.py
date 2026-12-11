@@ -211,7 +211,12 @@ def _server_access_log(snap, arn, service):
 
 def _distribution_logs(snap, arn, service):
     name = str(arn).rsplit(":", 1)[-1]
-    for d in ((snap.records or {}).get("cloudfront") or []):
+    found = (snap.records or {}).get("cloudfront")
+    if found is None:
+        return _rung(REQUEST, False, "cloudfront access logs",
+                     "the distribution list was not read, so whether one "
+                     "serves this store is not settled")
+    for d in found:
         if name not in (d.get("origins") or []):
             continue
         if (d.get("logging") or {}).get("enabled"):
@@ -223,35 +228,67 @@ def _distribution_logs(snap, arn, service):
         return _rung(REQUEST, False,
                      f"cloudfront access logs, distribution {d.get('id')}",
                      "the distribution has access logging off")
+    if not found:
+        return _rung(REQUEST, False, "cloudfront access logs",
+                     "the account has no distribution")
     return _rung(REQUEST, False, "cloudfront access logs",
-                 "no logged distribution serves this store")
+                 f"none of the {len(found)} distribution(s) read serves this "
+                 "store")
+
+
+GRAIN = {"HOURLY": "hourly granularity, so a window of minutes widens to "
+                   "an hour",
+         "DAILY": "daily granularity, so a window of hours widens to a day",
+         "MONTHLY": "monthly granularity, so a window of days widens to a "
+                    "month"}
 
 
 def _volume(snap, arn, service):
     records = snap.records or {}
-    cur = records.get("cost_and_usage") or []
-    flows = records.get("flow_logs") or []
-    active = [f for f in flows if f.get("enabled")]
-    if cur:
-        report = cur[0]
-        limits = ["daily granularity, so a window of hours widens to a day",
-                  "external egress only, so a copy inside the account is "
-                  "invisible",
-                  "not attributable to an identity"]
+    cur = records.get("cost_and_usage")
+    flows = records.get("flow_logs")
+    unread = [name for name, value in (("cost and usage report list", cur),
+                                       ("vpc flow log list", flows))
+              if value is None]
+
+    delivering = [r for r in (cur or []) if r.get("delivering", True)]
+    if delivering:
+        report = delivering[0]
+        grain = GRAIN.get(report.get("time_unit"))
+        limits = [grain] if grain else [
+            f"an unrecorded granularity ({report.get('time_unit')}), so how "
+            "far a window widens is not settled"]
+        limits += ["external egress only, so a copy inside the account is "
+                   "invisible",
+                   "not attributable to an identity"]
         if not report.get("resources_included"):
             limits.append("resource level data is off, so bytes cannot be "
                           "split per store")
         return _rung(VOLUME, True, f"cost and usage report "
                      f"{report.get('name', '')}",
                      "egress bytes bound what could have left", limits)
+
+    active = [f for f in (flows or []) if f.get("enabled")]
     if active:
         return _rung(VOLUME, True,
                      f"vpc flow logs on {active[0].get('resource_id', '')}",
                      "transferred bytes bound what could have left",
                      ["no object keys", "covers traffic through the VPC only",
                       "not attributable to an identity"])
+
+    # An unread setting and an absent one are different answers, because the
+    # bottom rung is the one that is supposed to always exist.
+    if unread:
+        return _rung(VOLUME, False, "cost and usage, vpc flow logs",
+                     f"not read: {', '.join(unread)}, so whether a volume "
+                     "bound exists is not settled")
+    broken = [r.get("name", "") for r in (cur or [])
+              if not r.get("delivering", True)]
+    if broken:
+        return _rung(VOLUME, False, "cost and usage",
+                     f"report {broken[0]} is configured and not delivering")
     return _rung(VOLUME, False, "cost and usage, vpc flow logs",
-                 "neither is available in this snapshot")
+                 "both were read and neither is configured")
 
 
 def ladder(snap, arn, service, window=None, retention_days=None,
