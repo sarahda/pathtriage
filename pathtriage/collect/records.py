@@ -69,6 +69,11 @@ class RecordCollector:
                 # The dispute is usually about what the log does not contain.
                 "log_file_validation": bool(t.get("LogFileValidationEnabled")),
                 "log_bucket": t.get("S3BucketName"),
+                "log_bucket_prefix": t.get("S3KeyPrefix"),
+                # Both are evidence destinations an attacker can reach: the key
+                # that decrypts the log, and the group the log is copied to.
+                "kms_key_id": t.get("KmsKeyId"),
+                "cloudwatch_log_group_arn": t.get("CloudWatchLogsLogGroupArn"),
             }
             entry.update(self._status(snap, ct, arn))
             entry["selectors"] = self._selectors(snap, ct, arn)

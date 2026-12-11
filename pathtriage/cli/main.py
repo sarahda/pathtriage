@@ -426,6 +426,53 @@ def cmd_window(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_tamper(args: argparse.Namespace) -> int:
+    """Who can reach the data and also destroy the record of reaching it."""
+    from pathtriage import snapshot as S
+    from pathtriage import tamper as T
+
+    try:
+        snap = S.read(args.snapshot)
+    except (OSError, S.Unreadable) as e:
+        print(f"[-] {e}", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    rows = T.findings(snap)
+    head = T.headline(rows)
+    targets = T.evidence_targets(snap)
+
+    print(head["line"].upper())
+    print()
+    if not targets:
+        print("  no trail or event data store in this snapshot, so there is")
+        print("  no record to destroy. Whether anything is recorded at all is")
+        print("  a separate question, which check answers per store.")
+        print()
+
+    for row in rows[: args.limit or len(rows)]:
+        if not (row["reaches"] or row["tampers"]):
+            continue
+        mark = "BOTH" if row["both"] else "    "
+        print(f"  {mark}  {row['kind']:5s} {row['name']}")
+        for hit in row["reaches"][:4]:
+            print(f"          reaches  {hit['name']}  ({hit['action']})")
+        if len(row["reaches"]) > 4:
+            print(f"          reaches  ... and {len(row['reaches']) - 4} more")
+        for effect in row["effects"]:
+            actions = sorted({t["action"] for t in row["tampers"]
+                              if t["effect"] == effect})
+            print(f"          can {effect}: {', '.join(actions[:3])}"
+                  + (f" +{len(actions) - 3}" if len(actions) > 3 else ""))
+        print()
+
+    if head["count"]:
+        print("For these identities an absent event proves nothing: the access")
+        print("and the means to leave no trace are held by the same principal,")
+        print("so logging being on does not license an exclusion.")
+        return EXIT_FINDINGS
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pathtriage", description="IAM attack-path discovery")
     parser.add_argument("--version", action="version", version=f"pathtriage {__version__}")
@@ -466,6 +513,12 @@ def build_parser() -> argparse.ArgumentParser:
                         default="data",
                         help="which evidence the window is measured against")
     window.set_defaults(func=cmd_window)
+
+    tamper = sub.add_parser(
+        "tamper", help="who can reach the data and also destroy the evidence")
+    tamper.add_argument("snapshot")
+    tamper.add_argument("--limit", type=int, default=0)
+    tamper.set_defaults(func=cmd_tamper)
 
     scan = sub.add_parser("scan", help="enumerate a provider and build the attack graph")
     scan.add_argument("--provider", choices=["aws", "azure"], required=True)
