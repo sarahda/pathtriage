@@ -473,6 +473,44 @@ def cmd_tamper(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_freeze(args: argparse.Namespace) -> int:
+    """Emit the commands that stop the evidence from expiring."""
+    from pathtriage import freeze as F
+    from pathtriage import snapshot as S
+
+    try:
+        snap = S.read(args.snapshot)
+    except (OSError, S.Unreadable) as e:
+        print(f"[-] {e}", file=sys.stderr)
+        return EXIT_CANNOT_RUN
+
+    result = F.plan(snap, lock_mode=args.lock_mode, lock_days=args.lock_days)
+    if not result["steps"]:
+        print("Nothing to freeze: no log destination in this snapshot expires")
+        print("on a schedule.")
+        for gap in result["gaps"]:
+            print(f"  gap: {gap}")
+        return EXIT_OK
+
+    print("Run these now, in this order. An investigation outlives most")
+    print("retention periods, so the first job is to stop the clock.")
+    print()
+    for step in result["steps"]:
+        flag = "" if step["reversible"] else "   [CANNOT BE UNDONE]"
+        print(f"  {step['order']}. {step['what']}{flag}")
+        print(f"     {step['why']}")
+        print(f"     {step['command']}")
+        print()
+    for gap in result["gaps"]:
+        print(f"  gap: {gap}")
+    if result["irreversible"]:
+        print(f"{len(result['irreversible'])} step(s) cannot be undone. "
+              "Enabling an")
+        print("object lock on a bucket is permanent, and versioning on that")
+        print("bucket can never be suspended again. Read them before running.")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pathtriage", description="IAM attack-path discovery")
     parser.add_argument("--version", action="version", version=f"pathtriage {__version__}")
@@ -519,6 +557,16 @@ def build_parser() -> argparse.ArgumentParser:
     tamper.add_argument("snapshot")
     tamper.add_argument("--limit", type=int, default=0)
     tamper.set_defaults(func=cmd_tamper)
+
+    freeze = sub.add_parser(
+        "freeze", help="commands that stop the evidence from expiring")
+    freeze.add_argument("snapshot")
+    freeze.add_argument("--lock-mode", choices=["GOVERNANCE", "COMPLIANCE"],
+                        default="GOVERNANCE",
+                        help="COMPLIANCE cannot be lifted by anyone, the "
+                             "account root included")
+    freeze.add_argument("--lock-days", type=int, default=365)
+    freeze.set_defaults(func=cmd_freeze)
 
     scan = sub.add_parser("scan", help="enumerate a provider and build the attack graph")
     scan.add_argument("--provider", choices=["aws", "azure"], required=True)
