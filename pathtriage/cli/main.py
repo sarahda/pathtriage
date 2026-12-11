@@ -305,8 +305,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     from pathtriage import check as C
     from pathtriage import snapshot as S
 
+    if args.second is not None:
+        snapshot, target = args.first, args.second
+    else:
+        snapshot, target = args.snapshot, args.first
     try:
-        service, arn, name = C.parse_target(args.target)
+        service, arn, name = C.parse_target(target)
     except ValueError as e:
         print(f"[-] {e}", file=sys.stderr)
         return EXIT_CANNOT_RUN
@@ -315,9 +319,9 @@ def cmd_check(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return EXIT_CANNOT_RUN
 
-    if args.snapshot:
+    if snapshot:
         try:
-            snap = S.read(args.snapshot)
+            snap = S.read(snapshot)
         except (OSError, S.Unreadable) as e:
             print(f"[-] {e}", file=sys.stderr)
             return EXIT_CANNOT_RUN
@@ -341,8 +345,21 @@ def cmd_check(args: argparse.Namespace) -> int:
                                "region": region, "resource_policy": None}
         RecordCollector(session, collector).collect(snap)
 
-    answer = C.verdict_for(snap, arn, service)
+    from pathtriage import blind as B
+    window = None
+    if args.window_start or args.window_end:
+        if not (args.window_start and args.window_end):
+            print("[-] a window needs both --window-start and --window-end",
+                  file=sys.stderr)
+            return EXIT_CANNOT_RUN
+        window = (args.window_start, args.window_end)
+    kept = B.evidence_retention(snap)
+    answer = C.verdict_for(snap, arn, service, window,
+                           retention_days=kept["days"],
+                           allow_unverified=args.allow_unverified_logs)
     print(f"{arn}")
+    if window:
+        print(f"  window {window[0]} to {window[1]}")
     print()
     print("  evidence")
     for r in answer["rungs"]:
@@ -354,8 +371,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"  names objects:     {'yes' if answer['can_name_objects'] else 'no'}")
     print(f"  can exclude:       {'yes' if answer['can_rule_out'] else 'NO'}")
     print(f"  why:               {answer['why']}")
+    for block in answer["blocks"]:
+        print(f"  blocks exclusion:  {block}")
     for limit in answer["limits"]:
         print(f"  limit:             {limit}")
+    if window is None:
+        print("  no window given, so only the present state of logging was")
+        print("  checked. Pass --window-start and --window-end to test")
+        print("  whether the record covers the span under investigation.")
     denied = snap.gaps_for(S.DENIED)
     if denied:
         print(f"  not readable:      {len(denied)} "
@@ -553,9 +576,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser(
         "check", help="one store: could a breach touching it be narrowed")
-    check.add_argument("target", help="an ARN, an s3:// URL, or a bucket name")
+    # Two positionals so the form matches the other commands, which all take
+    # the snapshot first. One positional is the target and the run goes live.
+    check.add_argument("first", metavar="SNAPSHOT",
+                       help="a snapshot file, or the target for a live run")
+    check.add_argument("second", metavar="TARGET", nargs="?",
+                       help="an ARN, an s3:// URL, or a bucket name")
     check.add_argument("--snapshot", default=None,
                        help="read a snapshot instead of the account")
+    check.add_argument("--window-start", default=None,
+                       help="ISO time the window opens, e.g. 2026-11-01T00:00Z")
+    check.add_argument("--window-end", default=None,
+                       help="ISO time the window closes")
+    check.add_argument("--allow-unverified-logs", action="store_true",
+                       help="accept a trail with log file validation off; "
+                            "without this an unvalidated log supports no "
+                            "exclusion")
     check.add_argument("--profile", default=None)
     check.add_argument("--region", default=None)
     check.set_defaults(func=cmd_check)

@@ -15,6 +15,7 @@ shrinks a notification set.
 from __future__ import annotations
 
 import fnmatch
+from datetime import datetime, timedelta, timezone
 
 OBJECT_KEY = "object-key"
 REQUEST = "request-level"
@@ -81,12 +82,75 @@ def selector_covers(selectors, arn, service):
     return {"covered": False, "reads": False, "why": "no selector names it"}
 
 
-def _rung(name, available, source="", why="", limits=()):
+def _rung(name, available, source="", why="", limits=(), blocks=()):
+    # limits qualify an exclusion; blocks withdraw it. A log that cannot be
+    # shown to have run through the whole window supports no exclusion over
+    # that window, however complete it looks right now.
     return {"rung": name, "available": available, "source": source,
-            "why": why, "limits": list(limits)}
+            "why": why, "limits": list(limits), "blocks": list(blocks)}
 
 
-def _data_events(snap, arn, service):
+def _moment(value):
+    if value is None or isinstance(value, datetime):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _day(moment):
+    return moment.strftime("%Y-%m-%d %H:%M")
+
+
+def window_conditions(trail, window, retention_days=None, now=None):
+    """Why an absent event over this window would not settle anything.
+
+    Two of the four conditions are about the whole window rather than the
+    present moment: logging has to have run for all of it, and the window has
+    to still sit inside retention. A trail that is logging now and a window
+    that opened before the record reaches back are each enough to make an
+    absent event uninformative.
+    """
+    start, end = _moment(window[0]), _moment(window[1])
+    if start is None or end is None:
+        return ["the window was not given, so only the present state of "
+                "logging was checked"]
+    now = _moment(now) or datetime.now(timezone.utc)
+    broken = []
+
+    logging_on = trail.get("logging")
+    stopped = _moment(trail.get("latest_stop_logging_time"))
+    started = _moment(trail.get("latest_start_logging_time"))
+    if logging_on is None:
+        broken.append("the trail status could not be read, so whether logging "
+                      "ran through the window is not settled")
+    elif logging_on is False:
+        broken.append("logging is off, so the end of the window is unrecorded")
+    else:
+        if started and started >= end:
+            broken.append(f"logging only began at {_day(started)}, after the "
+                          "window closed")
+        elif started and started > start:
+            broken.append(f"logging began at {_day(started)}, after the "
+                          "window opened")
+        if stopped and start <= stopped <= end:
+            broken.append(f"logging stopped at {_day(stopped)}, inside the "
+                          "window")
+
+    if retention_days is not None:
+        edge = now - timedelta(days=float(retention_days))
+        if start < edge:
+            broken.append(f"the record reaches back to {_day(edge)} and the "
+                          "window opens before that")
+    return broken
+
+
+def _data_events(snap, arn, service, window=None, retention_days=None,
+                 now=None, allow_unverified=False):
     trails = (snap.records or {}).get("trails") or []
     blind = [t for t in trails if t["selectors"]["basic"] is None
              and t["selectors"]["advanced"] is None]
@@ -111,15 +175,22 @@ def _data_events(snap, arn, service):
         return _rung(OBJECT_KEY, False, "cloudtrail data events",
                      "every trail covering this store has logging stopped")
     trail, cover = reading[0]
-    limits = []
+    limits, blocks = [], []
     if trail.get("log_file_validation") is False:
-        limits.append("log file validation is off, so the log cannot be shown "
-                      "to be unedited")
-    if trail.get("latest_stop_logging_time"):
+        # A log nobody can show to be unedited is the one an investigation is
+        # challenged on, so this withdraws the exclusion unless the operator
+        # accepts it.
+        (limits if allow_unverified else blocks).append(
+            "log file validation is off, so the log cannot be shown to be "
+            "unedited")
+    if window is not None:
+        blocks.extend(window_conditions(trail, window, retention_days, now))
+    elif trail.get("latest_stop_logging_time"):
         limits.append(f"logging last stopped at "
-                      f"{trail['latest_stop_logging_time']}")
+                      f"{trail['latest_stop_logging_time']}; pass a window to "
+                      "learn whether that falls inside it")
     return _rung(OBJECT_KEY, True, f"cloudtrail data events, trail "
-                 f"{trail.get('name', '')}", cover["why"], limits)
+                 f"{trail.get('name', '')}", cover["why"], limits, blocks)
 
 
 def _server_access_log(snap, arn, service):
@@ -183,9 +254,11 @@ def _volume(snap, arn, service):
                  "neither is available in this snapshot")
 
 
-def ladder(snap, arn, service):
+def ladder(snap, arn, service, window=None, retention_days=None,
+           now=None, allow_unverified=False):
     """Every rung, in resolution order, with why each is or is not available."""
-    key_rungs = [_data_events(snap, arn, service),
+    key_rungs = [_data_events(snap, arn, service, window, retention_days,
+                              now, allow_unverified),
                  _server_access_log(snap, arn, service)]
     out = []
     best_key = next((r for r in key_rungs if r["available"]), None)
@@ -197,22 +270,25 @@ def ladder(snap, arn, service):
     return out
 
 
-def resolution(snap, arn, service):
+def resolution(snap, arn, service, window=None, retention_days=None,
+               now=None, allow_unverified=False):
     """The highest available rung, and what it can and cannot settle."""
-    rungs = ladder(snap, arn, service)
+    rungs = ladder(snap, arn, service, window, retention_days, now,
+                   allow_unverified)
     for name in ORDER[:-1]:
         hit = next((r for r in rungs if r["rung"] == name and r["available"]),
                    None)
         if hit:
             return {"resolution": name,
                     "can_name_objects": name == OBJECT_KEY,
-                    "can_exclude": True,
+                    "can_exclude": not hit["blocks"],
+                    "blocks": hit["blocks"],
                     "source": hit["source"],
                     "why": hit["why"],
                     "limits": hit["limits"],
                     "rungs": rungs}
     return {"resolution": NO_EVIDENCE, "can_name_objects": False,
-            "can_exclude": False, "source": "",
+            "can_exclude": False, "blocks": [], "source": "",
             "why": "no evidence source covers this store",
             "limits": [], "rungs": rungs}
 

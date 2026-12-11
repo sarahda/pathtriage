@@ -63,13 +63,21 @@ def parse_target(target: str) -> tuple:
         "an s3:// URL, or a bucket name.")
 
 
-def verdict_for(snap: S.Snapshot, arn: str, service: str) -> dict:
+def verdict_for(snap: S.Snapshot, arn: str, service: str, window=None,
+                retention_days=None, now=None,
+                allow_unverified=False) -> dict:
     """The scoping verdict for one store: resolution, and what it settles."""
-    res = resolution(snap, arn, service)
+    res = resolution(snap, arn, service, window, retention_days, now,
+                     allow_unverified)
     verdict = {OBJECT_KEY: FULL, REQUEST: PARTIAL,
                VOLUME: PARTIAL, NO_EVIDENCE: NONE}[res["resolution"]]
     if res["resolution"] == OBJECT_KEY:
         why = res["why"]
+        if res["blocks"]:
+            # The source still names what it recorded, so access can be
+            # shown; what it cannot do is rule access out over the window.
+            verdict = PARTIAL
+            why = f"{why}, but {res['blocks'][0]}"
     elif res["resolution"] == NO_EVIDENCE:
         # The object-key rung's reason is the useful one: it says what stopped
         # the best source rather than that nothing was left.
@@ -83,4 +91,4 @@ def verdict_for(snap: S.Snapshot, arn: str, service: str) -> dict:
             "can_name_objects": res["can_name_objects"],
             "resolution": res["resolution"],
             "source": res["source"], "limits": res["limits"],
-            "rungs": res["rungs"]}
+            "blocks": res["blocks"], "rungs": res["rungs"]}
