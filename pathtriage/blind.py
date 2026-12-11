@@ -19,13 +19,13 @@ wrong.
 """
 from __future__ import annotations
 
-MEASURED = "measured"
-PLATFORM = "platform-default"
-UNBOUNDED = "unbounded"
+from pathtriage import record as R
+from pathtriage.record import MEASURED, PLATFORM, UNKNOWN  # noqa: F401
+
 # Not knowing how long a credential lasts is not the same as it lasting
-# forever. Reporting the first as the second inflates findings, which costs
-# more credibility than the finding is worth.
-UNKNOWN = "unknown"
+# forever, so UNKNOWN and UNBOUNDED stay apart: reporting the first as the
+# second inflates findings.
+UNBOUNDED = "unbounded"
 
 # CloudTrail keeps management events for ninety days at no charge and the
 # figure is not configurable, so it is the floor when no trail retains more.
@@ -144,7 +144,8 @@ def evidence_retention(snap, kind=DATA):
         bounded = [o for o in options if o["days"] is not None]
         best = max(bounded, key=lambda o: o["days"]) if bounded else options[-1]
     return {"days": best["days"], "basis": best["basis"], "kind": kind,
-            "what": best["what"], "considered": all_options}
+            "what": best["what"], "considered": all_options,
+            "claim": _claim_for(best).as_dict()}
 
 
 def blind_window(identity, retention):
@@ -178,6 +179,16 @@ def blind_window(identity, retention):
             "credential": life, "retention": retention,
             "why": f"{life['what']} outlives {_describe(kept)} evidence by "
                    f"{_describe(gap)}"}
+
+
+def _claim_for(option):
+    if option["basis"] == PLATFORM:
+        return R.platform(option["days"], option["what"])
+    if option["basis"] == UNKNOWN:
+        return R.unknown(option["what"])
+    return R.measured(option["days"], option["what"],
+                      "cloudtrail:DescribeTrails",
+                      "s3:GetBucketLifecycleConfiguration")
 
 
 def _describe(days):

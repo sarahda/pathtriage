@@ -10,6 +10,7 @@ the log destination as special, so the join is not made anywhere.
 """
 from __future__ import annotations
 
+from pathtriage import record as R
 from pathtriage.eval import iam
 
 # What each action does to the evidence, grouped because the report says which
@@ -137,19 +138,32 @@ def reaches(snap, identity):
     return out
 
 
+RULE = "APT-TAMPER"
+
+
 def findings(snap):
     """Identities ordered by whether the evidence sits inside their reach."""
     rows = []
+    sources = ["iam:ListRoles", "iam:ListUsers", "iam:GetPolicyVersion",
+               "cloudtrail:DescribeTrails"]
     for arn, identity in (snap.identities or {}).items():
         stores = reaches(snap, identity)
         tampering = can_tamper(snap, identity)
-        rows.append({
+        row = {
             "arn": arn, "name": identity.get("name", ""),
             "kind": identity.get("kind", ""),
             "reaches": stores, "tampers": tampering,
             "both": bool(stores and tampering),
             "effects": sorted({t["effect"] for t in tampering}),
-        })
+        }
+        # The fingerprint leaves the account out, so the same pattern in two
+        # client accounts shares an identifier.
+        R.stamp(row, RULE, identity.get("name", ""),
+                [s["store"] for s in stores],
+                [f"{t['kind']}:{t['action']}" for t in tampering],
+                reach_count=R.measured(len(stores), *sources),
+                tamper_count=R.measured(len(tampering), *sources))
+        rows.append(row)
     rows.sort(key=lambda r: (not r["both"], -len(r["reaches"]),
                              -len(r["tampers"])))
     return rows
