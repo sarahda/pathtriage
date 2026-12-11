@@ -14,9 +14,10 @@ MEASURED = "measured"               # read from the provider
 DERIVED = "derived"                 # computed from measured values
 CLIENT_SUPPLIED = "client-supplied"  # given by the operator, not verified
 PLATFORM = "platform-default"       # a documented default that cannot be read
+REFERENCE = "reference"             # a published figure from outside this account
 UNKNOWN = "unknown"                 # could not be established
 
-BASES = (MEASURED, DERIVED, CLIENT_SUPPLIED, PLATFORM, UNKNOWN)
+BASES = (MEASURED, DERIVED, CLIENT_SUPPLIED, PLATFORM, REFERENCE, UNKNOWN)
 
 RULESET = "pathtriage.rules/1"
 
@@ -53,6 +54,10 @@ def client_supplied(value, note=""):
 
 def platform(value, note=""):
     return Claim(value, PLATFORM, [], note)
+
+
+def reference(value, citation):
+    return Claim(value, REFERENCE, [], citation)
 
 
 def unknown(note=""):

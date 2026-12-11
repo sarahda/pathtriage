@@ -395,7 +395,24 @@ def cmd_window(args: argparse.Namespace) -> int:
     print("    x = a source of the other kind, not counted")
     print()
 
-    rows = B.worst(snap)
+    lag = B.detection_lag(args.detection_lag)
+    if lag["days"] is None:
+        print("Detection lag: not given, so the window below assumes the")
+        print("investigation opens the moment the credential is used. Pass")
+        print("--detection-lag with your own figure, or internal / external /")
+        print("global for a published median.")
+    else:
+        effective = B.effective_retention(kept, lag)
+        print(f"Detection lag: {B._describe(lag['days'])}  "
+              f"({lag['basis']}, {lag['claim']['note']})")
+        print(f"Evidence left once that lag is spent: "
+              f"{B._describe(effective['days'])}")
+        if effective["covers_the_compromise"] is False:
+            print("  The lag outruns retention, so the record has already")
+            print("  closed over the compromise itself before anyone looks.")
+    print()
+
+    rows = B.worst(snap, args.detection_lag)
     if not rows:
         print("  no identities in this snapshot")
         return EXIT_CANNOT_RUN
@@ -546,6 +563,10 @@ def build_parser() -> argparse.ArgumentParser:
     window = sub.add_parser(
         "window", help="how long credentials outlive the evidence of their use")
     window.add_argument("snapshot")
+    window.add_argument("--detection-lag", default=None,
+                        help="days between the compromise and the moment "
+                             "anyone starts looking, or internal / external / "
+                             "global for a published median")
     window.add_argument("--limit", type=int, default=0)
     window.add_argument("--kind", choices=["data", "management"],
                         default="data",

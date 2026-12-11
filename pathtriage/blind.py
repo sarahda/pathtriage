@@ -148,35 +148,49 @@ def evidence_retention(snap, kind=DATA):
             "claim": _claim_for(best).as_dict()}
 
 
-def blind_window(identity, retention):
+def blind_window(identity, retention, lag=None):
     """The span a credential could have been used over with nothing kept.
 
     Returns {days, bounded, why}. days of None with bounded False means the
     span has no upper bound, which is the case for a credential that never
-    expires.
+    expires. The lag shortens what the record still covers, because evidence
+    ages out while nobody is looking.
     """
     life = credential_life(identity)
-    kept = retention["days"]
+    if not isinstance(lag, dict):
+        lag = detection_lag(lag)
+    effective = effective_retention(retention, lag)
+    kept = effective["days"]
+    base = {"credential": life, "retention": retention, "lag": lag,
+            "effective_retention": effective}
+
     if life["basis"] == UNKNOWN:
-        return {"days": None, "bounded": None,
-                "credential": life, "retention": retention,
+        return {**base, "days": None, "bounded": None,
                 "why": f"{life['what']}, so the window cannot be computed"}
     if life["days"] is None:
-        return {"days": None, "bounded": False,
-                "credential": life, "retention": retention,
+        return {**base, "days": None, "bounded": False,
                 "why": f"{life['what']}, so the window has no upper bound; "
+                       f"{_describe(kept)} evidence is left once "
+                       f"{lag['what']} is spent"
+                       if lag["days"] else
+                       f"{life['what']}, so the window has no upper bound; "
                        f"{_describe(kept)} evidence is kept"}
     if kept is None:
-        return {"days": 0.0, "bounded": True,
-                "credential": life, "retention": retention,
+        return {**base, "days": 0.0, "bounded": True,
                 "why": f"evidence is kept for as long as {life['what']} lasts"}
+    # A lag that outruns retention closes the window over the compromise
+    # itself, so the whole credential life is blind however short it is.
+    if effective["covers_the_compromise"] is False:
+        return {**base, "days": life["days"], "bounded": True,
+                "why": f"{lag['what']} outruns "
+                       f"{_describe(retention['days'])} of evidence, so "
+                       f"nothing is kept by the time anyone looks and the "
+                       f"whole {life['what']} is blind"}
     gap = life["days"] - kept
     if gap <= 0:
-        return {"days": 0.0, "bounded": True,
-                "credential": life, "retention": retention,
+        return {**base, "days": 0.0, "bounded": True,
                 "why": f"{_describe(kept)} evidence covers {life['what']}"}
-    return {"days": gap, "bounded": True,
-            "credential": life, "retention": retention,
+    return {**base, "days": gap, "bounded": True,
             "why": f"{life['what']} outlives {_describe(kept)} evidence by "
                    f"{_describe(gap)}"}
 
@@ -202,12 +216,13 @@ def _describe(days):
     return f"{days:.0f} days"
 
 
-def worst(snap):
+def worst(snap, lag=None):
     """The identity whose credentials outlive the evidence by the most."""
     retention = evidence_retention(snap)
+    lag = detection_lag(lag)
     rows = []
     for arn, identity in (snap.identities or {}).items():
-        window = blind_window(identity, retention)
+        window = blind_window(identity, retention, lag)
         rows.append({"arn": arn, "name": identity.get("name", ""),
                      "kind": identity.get("kind", ""), **window})
     # Unbounded first, then the largest gap, then the ones that could not be
@@ -216,3 +231,52 @@ def worst(snap):
                              r["bounded"] is not False,
                              -(r["days"] or 0)))
     return rows
+
+
+# Detection lag cannot be read from an account, so it is never assumed. The
+# operator gives their own figure, or names a published one, and the report
+# says which.
+LAG_REFERENCE = {
+    "global": (14, "Mandiant M-Trends 2026, global median dwell time across "
+                   "2025 investigations"),
+    "internal": (9, "Mandiant M-Trends 2026, median dwell time for incidents "
+                    "discovered internally in 2025"),
+    "external": (25, "Mandiant M-Trends 2026, median dwell time for incidents "
+                     "learned of by external notification in 2025"),
+}
+
+
+def detection_lag(value=None):
+    """Days between the compromise and the moment anyone starts looking."""
+    if value is None:
+        return {"days": None, "basis": UNKNOWN,
+                "what": "detection lag was not given",
+                "claim": R.unknown("not given").as_dict()}
+    if isinstance(value, str) and value in LAG_REFERENCE:
+        days, citation = LAG_REFERENCE[value]
+        return {"days": float(days), "basis": R.REFERENCE,
+                "what": f"the {value} median detection lag of "
+                        f"{days} days",
+                "claim": R.reference(float(days), citation).as_dict()}
+    days = float(value)
+    if days < 0:
+        raise ValueError("a detection lag cannot be negative")
+    return {"days": days, "basis": R.CLIENT_SUPPLIED,
+            "what": f"a detection lag of {_describe(days)}",
+            "claim": R.client_supplied(days, "given by the operator").as_dict()}
+
+
+def effective_retention(retention, lag):
+    """What the record still covers once the lag is spent.
+
+    Evidence ages out while nobody is looking. A seven day log and a
+    fourteen day lag leave nothing: by the time the investigation opens, the
+    window has already closed over the compromise itself.
+    """
+    kept, spent = retention["days"], lag["days"]
+    if kept is None or spent is None:
+        return {"days": kept, "covers_the_compromise": None if spent is None
+                else True, "lag": lag, "retention": retention}
+    left = kept - spent
+    return {"days": max(0.0, left), "covers_the_compromise": left > 0,
+            "lag": lag, "retention": retention}
